@@ -148,13 +148,15 @@ define do_install
 	$(Q)$(INSTALL) $(if $3,-m $3,) $1 '$(DESTDIR)$2'
 endef
 
-# Preserve symlinks at installation.
+# Preserve symlinks at installation. cp(1) derives the mode of the copies from
+# the umask, so set it explicitly afterwards, like do_install does.
 define do_s_install
 	$(call msg,INSTALL,$1)
 	$(Q)if [ ! -d '$(DESTDIR)$2' ]; then		\
 		$(INSTALL) -d -m 755 '$(DESTDIR)$2';	\
 	fi;
 	$(Q)cp -fR $1 '$(DESTDIR)$2'
+	$(Q)chmod $(if $3,$3,644) $(foreach f,$1,'$(DESTDIR)$2/$(notdir $f)')
 endef
 
 install: all install_headers install_pkgconfig
