@@ -8797,8 +8797,7 @@ static int bpf_object_load_prog(struct bpf_object *obj, struct bpf_program *prog
 
 	if (obj->gen_loader) {
 		bpf_gen__prog_load(obj->gen_loader, prog->type, prog->name,
-				   license, insns, insns_cnt, &load_attr,
-				   prog - obj->programs);
+				   license, insns, insns_cnt, &load_attr);
 		*prog_fd = -1;
 		return 0;
 	}
@@ -9141,6 +9140,19 @@ static int bpf_program_record_relos(struct bpf_program *prog)
 	return 0;
 }
 
+/* The loader keeps the fds of the programs in the order of bpf_object__load_progs() */
+static int bpf_program_gen_idx(const struct bpf_program *prog)
+{
+	const struct bpf_program *p;
+	int idx = 0;
+
+	for (p = prog->obj->programs; p != prog; p++)
+		if (!prog_is_subprog(prog->obj, p) &&
+		    p->load_strategy == BPF_PROG_LOAD_STRATEGY_AUTO)
+			idx++;
+	return idx;
+}
+
 /* The struct_ops map that has the program. NULL if there is none, or more than one. */
 static struct bpf_map *find_prog_st_ops_map(struct bpf_object *obj, struct bpf_program *prog)
 {
@@ -9275,9 +9287,12 @@ static int append_shared_func(struct bpf_program *img, struct bpf_program *prog,
 	err = save_subprog_offsets(img, func);
 	for (i = 0; i < prog->nr_reloc && !err; i++) {
 		relo = prog->reloc_desc[i];
-		if (relo.type != RELO_INSN_ARRAY || relo.insn_idx < from || relo.insn_idx >= to)
+		if (relo.insn_idx < from || relo.insn_idx >= to)
 			continue;
 		relo.insn_idx += off - from;
+		img->reloc_desc[img->nr_reloc++] = relo;
+		if (relo.type != RELO_INSN_ARRAY)
+			continue;
 		err = create_jt_map(prog->obj, img, &relo);
 		img->insns[relo.insn_idx].imm = err;
 		err = min(err, 0);
@@ -9295,6 +9310,7 @@ static int append_shared_prog(struct bpf_program *img, struct bpf_program *prog)
 {
 	size_t old_cnt = img->insns_cnt, cnt = old_cnt + prog->subprogs[0].sub_insn_off, end;
 	struct bpf_program *subprog;
+	struct reloc_desc *relos;
 	struct bpf_insn *insns;
 	int i, err;
 
@@ -9311,6 +9327,11 @@ static int append_shared_prog(struct bpf_program *img, struct bpf_program *prog)
 		return -ENOMEM;
 	img->insns = insns;
 	img->insns_cnt = cnt;
+	relos = libbpf_reallocarray(img->reloc_desc, img->nr_reloc + prog->nr_reloc,
+				    sizeof(*relos));
+	if (!relos)
+		return -ENOMEM;
+	img->reloc_desc = relos;
 
 	err = append_shared_func(img, prog, prog, 0, prog->subprogs[0].sub_insn_off);
 	for (i = 0; i < prog->subprog_cnt && !err; i++) {
@@ -9339,6 +9360,8 @@ static void bpf_object_load_shared(struct bpf_object *obj, struct bpf_program *f
 	first->can_share = false;
 	img.insns = img.func_info = img.line_info = img.subprogs = NULL;
 	img.insns_cnt = img.func_info_cnt = img.line_info_cnt = img.subprog_cnt = 0;
+	img.reloc_desc = NULL;
+	img.nr_reloc = 0;
 	for (i = 0; i < obj->nr_programs; i++)
 		obj->programs[i].sub_insn_off = 0;
 
@@ -9360,16 +9383,19 @@ static void bpf_object_load_shared(struct bpf_object *obj, struct bpf_program *f
 			entry->expected_attach_type = prog->expected_attach_type;
 			entry->attach_btf_id = prog->attach_btf_id;
 			entry->attach_btf_obj_fd = prog->attach_btf_obj_fd;
+			entry->prog_fd = obj->gen_loader ? bpf_program_gen_idx(prog) : 0;
 			libbpf_strlcpy(entry->prog_name, prog->name, sizeof(entry->prog_name));
 		}
 	} while (cnt != img.entry_cnt);
 
+	if (!err && cnt && obj->gen_loader)
+		bpf_program_record_relos(&img);
 	if (!err && cnt)
 		err = bpf_object_load_prog(obj, &img, img.insns, img.insns_cnt,
 					   obj->license, obj->kern_version, &first->fd);
 	if (cnt)
 		pr_debug("prog '%s': load with %u entries: %s\n", first->name, cnt, errstr(err));
-	for (i = 0; i < cnt && !err; i++) {
+	for (i = 0; i < cnt && !err && !obj->gen_loader; i++) {
 		progs[i]->fd = img.entries[i].prog_fd;
 		bpf_object__bind_rodata(obj, progs[i], progs[i]->fd);
 	}
@@ -9381,6 +9407,7 @@ static void bpf_object_load_shared(struct bpf_object *obj, struct bpf_program *f
 	free(img.func_info);
 	free(img.line_info);
 	free(img.subprogs);
+	free(img.reloc_desc);
 }
 
 static int
@@ -9391,7 +9418,7 @@ bpf_object__load_progs(struct bpf_object *obj, int log_level)
 	int err;
 
 	bpf_object__for_each_program(prog, obj)
-		prog->can_share = !obj->gen_loader && !log_level && prog_can_share(obj, prog);
+		prog->can_share = !log_level && prog_can_share(obj, prog);
 
 	for (i = 0; i < obj->nr_programs; i++) {
 		prog = &obj->programs[i];
@@ -10097,19 +10124,6 @@ static int bpf_map_prepare_vdata(const struct bpf_map *map)
 	}
 
 	return 0;
-}
-
-/* The loader keeps the fds of the programs in the order of bpf_object__load_progs() */
-static int bpf_program_gen_idx(const struct bpf_program *prog)
-{
-	const struct bpf_program *p;
-	int idx = 0;
-
-	for (p = prog->obj->programs; p != prog; p++)
-		if (!prog_is_subprog(prog->obj, p) &&
-		    p->load_strategy == BPF_PROG_LOAD_STRATEGY_AUTO)
-			idx++;
-	return idx;
 }
 
 static int bpf_map_gen_struct_ops_update(struct bpf_map *map)

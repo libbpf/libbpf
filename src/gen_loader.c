@@ -995,10 +995,51 @@ static void info_blob_bswap(struct bpf_gen *gen, int func_info, int line_info,
 		bpf_core_relo_bswap(cr++);
 }
 
+/* if (!(reg op 0)) goto label */
+static int emit_goto_unless(struct bpf_gen *gen, int op, int reg)
+{
+	emit(gen, BPF_JMP_IMM(op, reg, 0, 1));
+	emit(gen, BPF_JMP_A(0));
+	return gen->insn_cur - gen->insn_start;
+}
+
+static void emit_label(struct bpf_gen *gen, int from)
+{
+	struct bpf_insn *insn = gen->insn_start + from;
+	int off = (gen->insn_cur - gen->insn_start - from) / 8;
+
+	if (!gen->error)
+		insn[-1] = is_simm16(off) ? BPF_JMP_A(off) : BPF_JMP32_A(off);
+}
+
+/* The kernel wants them right after the attr */
+static int add_entries(struct bpf_gen *gen, struct bpf_prog_load_opts *load_attr)
+{
+	struct bpf_prog_entry *e, *src = load_attr->entries;
+	int i, off = add_data(gen, src, load_attr->entry_cnt * sizeof(*e));
+
+	for (i = 0, e = gen->data_start + off; i < load_attr->entry_cnt && !gen->error; i++, e++) {
+		e->insn_off = tgt_endian(e->insn_off);
+		e->prog_type = tgt_endian(e->prog_type);
+		e->prog_flags = tgt_endian(e->prog_flags);
+		e->expected_attach_type = tgt_endian(e->expected_attach_type);
+		e->attach_btf_id = tgt_endian(e->attach_btf_id);
+		e->prog_fd = 0;
+	}
+	return off;
+}
+
+#define entry_field(entries, i, field) \
+	(entries + i * sizeof(struct bpf_prog_entry) + offsetof(struct bpf_prog_entry, field))
+
+/*
+ * A load with entries is for the next program and for those with the indexes in
+ * prog_fd of the entries. It can fail. Their own loads are skipped when it does not.
+ */
 void bpf_gen__prog_load(struct bpf_gen *gen,
 			enum bpf_prog_type prog_type, const char *prog_name,
 			const char *license, struct bpf_insn *insns, size_t insn_cnt,
-			struct bpf_prog_load_opts *load_attr, int prog_idx)
+			struct bpf_prog_load_opts *load_attr)
 {
 	int func_info_tot_sz = load_attr->func_info_cnt *
 			       load_attr->func_info_rec_size;
@@ -1008,20 +1049,29 @@ void bpf_gen__prog_load(struct bpf_gen *gen,
 			       sizeof(struct bpf_core_relo);
 	int prog_load_attr, license_off, insns_off, func_info, line_info, core_relos;
 	int attr_size = offsetofend(union bpf_attr, core_relo_rec_size);
+	int i, entries = 0, entry_cnt = load_attr->entry_cnt, out = 0;
 	union bpf_attr attr;
+
+	if (entry_cnt) {
+		attr_size = offsetofend(union bpf_attr, entry_rec_size);
+	} else if (gen->has_entries) {
+		emit2(gen, BPF_LD_IMM64_RAW_FULL(BPF_REG_0, BPF_PSEUDO_MAP_IDX_VALUE,
+						 0, 0, 0, blob_prog_fd_off(gen, gen->nr_progs)));
+		emit(gen, BPF_LDX_MEM(BPF_W, BPF_REG_0, BPF_REG_0, 0));
+		out = emit_goto_unless(gen, BPF_JEQ, BPF_REG_0);
+	}
 
 	memset(&attr, 0, attr_size);
 	/* add license string to blob of bytes */
 	license_off = add_data(gen, license, strlen(license) + 1);
 	/* add insns to blob of bytes */
 	insns_off = add_data(gen, insns, insn_cnt * sizeof(struct bpf_insn));
-	pr_debug("gen: prog_load: prog_idx %d type %u insn off %d insns_cnt %zu license off %d\n",
-		 prog_idx, prog_type, insns_off, insn_cnt, license_off);
+	pr_debug("gen: prog_load: prog_idx %u type %u insn off %d insns_cnt %zu license off %d\n",
+		 gen->nr_progs, prog_type, insns_off, insn_cnt, license_off);
 
 	/* convert blob insns to target endianness */
 	if (gen->swapped_endian && !gen->error) {
 		struct bpf_insn *insn = gen->data_start + insns_off;
-		int i;
 
 		for (i = 0; i < insn_cnt; i++, insn++)
 			bpf_insn_bswap(insn);
@@ -1061,7 +1111,14 @@ void bpf_gen__prog_load(struct bpf_gen *gen,
 		info_blob_bswap(gen, func_info, line_info, core_relos, load_attr);
 
 	libbpf_strlcpy(attr.prog_name, prog_name, sizeof(attr.prog_name));
+	attr.entry_cnt = tgt_endian(load_attr->entry_cnt);
+	attr.entry_rec_size = tgt_endian(load_attr->entry_rec_size);
 	prog_load_attr = add_data(gen, &attr, attr_size);
+	if (entry_cnt) {
+		entries = add_entries(gen, load_attr);
+		attr_size = gen->data_cur - gen->data_start - prog_load_attr;
+		emit_rel_store(gen, attr_field(prog_load_attr, entries), entries);
+	}
 	pr_debug("gen: prog_load: attr: off %d size %d\n",
 		 prog_load_attr, attr_size);
 
@@ -1097,6 +1154,9 @@ void bpf_gen__prog_load(struct bpf_gen *gen,
 		/* attach_btf_id is a struct in the BTF of the object */
 		move_stack2blob(gen, attr_field(prog_load_attr, attach_btf_obj_fd), 4,
 				stack_off(btf_fd));
+	for (i = 0; i < entry_cnt && prog_type == BPF_PROG_TYPE_STRUCT_OPS; i++)
+		move_stack2blob(gen, entry_field(entries, i, attach_btf_obj_fd), 4,
+				stack_off(btf_fd));
 	if (gen->attach_kind) {
 		emit_find_attach_target(gen);
 		/* populate union bpf_attr with btf_id and btf_obj_fd found by helper */
@@ -1119,12 +1179,23 @@ void bpf_gen__prog_load(struct bpf_gen *gen,
 				    attr_field(prog_load_attr, attach_btf_obj_fd));
 		gen->attach_kind = 0;
 	}
-	emit_check_err(gen);
+	if (entry_cnt)
+		out = emit_goto_unless(gen, BPF_JSGE, BPF_REG_7);
+	else
+		emit_check_err(gen);
 	/* remember prog_fd in the blob, if successful */
 	emit2(gen, BPF_LD_IMM64_RAW_FULL(BPF_REG_1, BPF_PSEUDO_MAP_IDX_VALUE,
 					 0, 0, 0, blob_prog_fd_off(gen, gen->nr_progs)));
 	emit(gen, BPF_STX_MEM(BPF_W, BPF_REG_1, BPF_REG_7, 0));
-	gen->nr_progs++;
+	for (i = 0; i < entry_cnt; i++)
+		move_blob2blob(gen, blob_prog_fd_off(gen, load_attr->entries[i].prog_fd), 4,
+			       entry_field(entries, i, prog_fd));
+	if (out)
+		emit_label(gen, out);
+	if (entry_cnt)
+		gen->has_entries = true;
+	else
+		gen->nr_progs++;
 }
 
 /*
