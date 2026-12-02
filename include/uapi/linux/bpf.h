@@ -940,6 +940,7 @@ union bpf_iter_link_info {
  *		by *prog_fd*, and the stream is identified by the *stream_id*.
  *		The data is copied to a buffer pointed to by *stream_buf*, and
  *		filled less than or equal to *stream_buf_len* bytes.
+ *		The caller needs **CAP_PERFMON**.
  *
  *	Return
  *		Number of bytes read from the stream on success, or -1 if an
@@ -959,7 +960,7 @@ union bpf_iter_link_info {
  *	Description
  *		Open a file descriptor for one of the BPF streams associated
  *		with the program identified by *prog_fd*. The stream is selected
- *		by *stream_id*.
+ *		by *stream_id*. The caller needs **CAP_PERFMON**.
  *
  *		The returned file descriptor supports **read**\ (2) and
  *		**poll**\ (2). Reads block while the stream is empty unless
@@ -1598,6 +1599,14 @@ union bpf_attr {
 						   * struct stored as the
 						   * map value
 						   */
+		/*
+		 * BPF_MAP_TYPE_STRUCT_OPS takes one of the two ids.
+		 * btf_value_type_id is a struct in btf_fd, e.g.
+		 * tcp_congestion_ops, and value_size is its size. The kernel
+		 * finds its struct_ops and the members by name.
+		 * BPF_MAP_UPDATE_ELEM takes the struct of btf_fd.
+		 * BPF_MAP_LOOKUP_ELEM returns the struct of the kernel.
+		 */
 		/* Any per-map-type extra fields
 		 *
 		 * BPF_MAP_TYPE_BLOOM_FILTER - the lowest 4 bits indicate the
@@ -1685,7 +1694,14 @@ union bpf_attr {
 		union {
 			/* valid prog_fd to attach to bpf prog */
 			__u32		attach_prog_fd;
-			/* or valid module BTF object fd or 0 to attach to vmlinux */
+			/*
+			 * or valid module BTF object fd or 0 to attach to
+			 * vmlinux. BPF_PROG_TYPE_STRUCT_OPS takes the BTF of
+			 * the bpf object too. Then attach_btf_id is a struct
+			 * in that BTF and expected_attach_type is the index
+			 * of its member. The kernel finds its struct_ops and
+			 * the member by name.
+			 */
 			__u32		attach_btf_obj_fd;
 		};
 		__u32		core_relo_cnt;	/* number of bpf_core_relo */
@@ -5478,6 +5494,8 @@ union bpf_attr {
  *	Return
  *		0 on success.
  *		**-EINVAL** if *timer* was not initialized with bpf_timer_init() earlier.
+ *		**-ENOENT** if the containing map element is no longer in the map
+ *		or the timer was invalidated by map cleanup.
  *		**-EPERM** if *timer* is in a map that doesn't have any user references.
  *		The user space should either hold a file descriptor to a map with timers
  *		or pin such map in bpffs. When map is unpinned or file descriptor is
