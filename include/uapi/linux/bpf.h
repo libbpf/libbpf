@@ -289,6 +289,10 @@ union bpf_iter_link_info {
  *		The close-on-exec file descriptor flag (see **fcntl**\ (2)) is
  *		automatically enabled for the new file descriptor.
  *
+ *		Each of the *entries* names a function of *insns* that is
+ *		loaded as one more program. Its file descriptor is returned in
+ *		*prog_fd* of the entry.
+ *
  *	Return
  *		A new file descriptor (a nonnegative integer), or -1 if an
  *		error occurred (in which case, *errno* is set appropriately).
@@ -1568,6 +1572,25 @@ struct bpf_common_attr {
 
 #define BPF_OBJ_NAME_LEN 16U
 
+/*
+ * A function of the insns of BPF_PROG_LOAD that is a main program too. It becomes
+ * a program of its own, like the function at insn 0, and they share the other
+ * functions. The other attributes of the load hold for it as well.
+ *
+ * Type, flags and attach point have to be those of the load, but for the member and
+ * BPF_F_SLEEPABLE of a struct_ops. It takes CAP_BPF and func_info. All get an fd, or none.
+ */
+struct bpf_prog_entry {
+	__u32	insn_off;
+	__u32	prog_type;
+	__u32	prog_flags;
+	__u32	expected_attach_type;
+	__u32	attach_btf_id;
+	__u32	attach_btf_obj_fd;
+	__u32	prog_fd;	/* output */
+	char	prog_name[BPF_OBJ_NAME_LEN];
+};
+
 enum {
 	BPF_STREAM_STDOUT = 1,
 	BPF_STREAM_STDERR = 2,
@@ -1738,6 +1761,10 @@ union bpf_attr {
 		 * verification.
 		 */
 		__s32		keyring_id;
+		/* More main programs in the same insns, see struct bpf_prog_entry. */
+		__aligned_u64	entries;
+		__u32		entry_cnt;
+		__u32		entry_rec_size;
 	};
 
 	struct { /* anonymous struct used by BPF_OBJ_* commands */
@@ -5457,6 +5484,9 @@ union bpf_attr {
  * long bpf_sys_bpf(u32 cmd, void *attr, u32 attr_size)
  * 	Description
  * 		Execute bpf syscall with given arguments.
+ *
+ * 		The *entries* of **BPF_PROG_LOAD** have to follow the attributes,
+ * 		*attr_size* covers both.
  * 	Return
  * 		A syscall result.
  *
@@ -6887,7 +6917,7 @@ struct bpf_prog_info {
 	__u32 verified_insns;
 	__u32 attach_btf_obj_id;
 	__u32 attach_btf_id;
-	__u32 :32;
+	__u32 owner_prog_id; /* the program that has the code, see struct bpf_prog_entry */
 } __attribute__((aligned(8)));
 
 struct bpf_map_info {
