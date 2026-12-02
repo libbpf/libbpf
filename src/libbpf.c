@@ -521,6 +521,11 @@ struct bpf_program {
 
 	struct bpf_light_subprog *subprogs;
 	__u32 subprog_cnt;
+
+	bool can_share;
+	/* only in the image of many programs, see bpf_object_load_shared() */
+	struct bpf_prog_entry *entries;
+	__u32 entry_cnt;
 };
 
 struct bpf_struct_ops {
@@ -8688,6 +8693,25 @@ static int bpf_object__bind_arena(struct bpf_object *obj, struct bpf_program *pr
 	return 0;
 }
 
+static void bpf_object__bind_rodata(struct bpf_object *obj, struct bpf_program *prog, int prog_fd)
+{
+	struct bpf_map *map;
+
+	if (!obj->has_rodata || !kernel_supports(obj, FEAT_PROG_BIND_MAP))
+		return;
+
+	bpf_object__for_each_map(map, obj) {
+		if (map->libbpf_type != LIBBPF_MAP_RODATA)
+			continue;
+
+		if (bpf_prog_bind_map(prog_fd, map->fd, NULL)) {
+			pr_warn("prog '%s': failed to bind map '%s': %s\n",
+				prog->name, map->real_name, errstr(errno));
+			/* Don't fail hard if can't bind rodata. */
+		}
+	}
+}
+
 static int bpf_object_load_prog(struct bpf_object *obj, struct bpf_program *prog,
 				struct bpf_insn *insns, int insns_cnt,
 				const char *license, __u32 kern_version, int *prog_fd)
@@ -8747,6 +8771,9 @@ static int bpf_object_load_prog(struct bpf_object *obj, struct bpf_program *prog
 	}
 	load_attr.log_level = log_level;
 	load_attr.prog_flags = prog->prog_flags;
+	load_attr.entries = prog->entries;
+	load_attr.entry_cnt = prog->entry_cnt;
+	load_attr.entry_rec_size = prog->entry_cnt ? sizeof(*prog->entries) : 0;
 	load_attr.fd_array = obj->fd_array;
 	err = bpf_object__bind_arena(obj, prog, &load_attr);
 	if (err)
@@ -8815,27 +8842,15 @@ retry_load:
 				 prog->name, log_buf);
 		}
 
-		if (obj->has_rodata && kernel_supports(obj, FEAT_PROG_BIND_MAP)) {
-			struct bpf_map *map;
-			int i;
-
-			for (i = 0; i < obj->nr_maps; i++) {
-				map = &prog->obj->maps[i];
-				if (map->libbpf_type != LIBBPF_MAP_RODATA)
-					continue;
-
-				if (bpf_prog_bind_map(ret, map->fd, NULL)) {
-					pr_warn("prog '%s': failed to bind map '%s': %s\n",
-						prog->name, map->real_name, errstr(errno));
-					/* Don't fail hard if can't bind rodata. */
-				}
-			}
-		}
+		bpf_object__bind_rodata(obj, prog, ret);
 
 		*prog_fd = ret;
 		ret = 0;
 		goto out;
 	}
+
+	if (prog->entry_cnt && !load_attr.log_true_size)
+		goto out;
 
 	if (log_level == 0) {
 		log_level = 1;
@@ -8855,6 +8870,13 @@ retry_load:
 
 	/* post-process verifier log to improve error descriptions */
 	fixup_verifier_log(prog, log_buf, log_buf_size);
+
+	/* the loads of the copies overwrite it */
+	if (prog->entry_cnt) {
+		pr_debug("prog '%s': -- BEGIN SHARED LOAD LOG --\n%s-- END SHARED LOAD LOG --\n",
+			 prog->name, log_buf);
+		goto out;
+	}
 
 	pr_warn("prog '%s': BPF program load failed: %s\n", prog->name, errstr(errno));
 	pr_perm_msg(ret);
@@ -9119,12 +9141,257 @@ static int bpf_program_record_relos(struct bpf_program *prog)
 	return 0;
 }
 
+/* The struct_ops map that has the program. NULL if there is none, or more than one. */
+static struct bpf_map *find_prog_st_ops_map(struct bpf_object *obj, struct bpf_program *prog)
+{
+	struct bpf_map *map, *found = NULL;
+	int i, vlen;
+
+	bpf_object__for_each_map(map, obj) {
+		if (!bpf_map__is_struct_ops(map) || !map->autocreate)
+			continue;
+		vlen = btf_vlen(btf__type_by_id(obj->btf, map->st_ops->type_id));
+		for (i = 0; i < vlen; i++) {
+			if (map->st_ops->progs[i] != prog)
+				continue;
+			if (found)
+				return NULL;
+			found = map;
+		}
+	}
+	return found;
+}
+
+static bool prog_can_share(struct bpf_object *obj, struct bpf_program *prog)
+{
+	const struct bpf_sec_def *def = prog->sec_def;
+	LIBBPF_OPTS(bpf_prog_load_opts, opts);
+	struct bpf_insn *insn = prog->insns;
+	struct reloc_desc *relo;
+	struct bpf_map *map;
+	size_t i;
+
+	if (!prog->subprog_cnt || !prog->func_info || prog->prog_ifindex ||
+	    prog->load_strategy != BPF_PROG_LOAD_STRATEGY_AUTO || prog->exception_cb_idx >= 0)
+		return false;
+	if (prog->type == BPF_PROG_TYPE_TRACING || prog->type == BPF_PROG_TYPE_LSM ||
+	    prog->type == BPF_PROG_TYPE_EXT)
+		return false;
+	if (prog->type == BPF_PROG_TYPE_STRUCT_OPS && !find_prog_st_ops_map(obj, prog))
+		return false;
+	/* It would hold the maps of all. A map that holds it until it's freed would never go. */
+	if (prog->type == BPF_PROG_TYPE_XDP && (prog->expected_attach_type == BPF_XDP_CPUMAP ||
+						prog->expected_attach_type == BPF_XDP_DEVMAP))
+		return false;
+	bpf_object__for_each_map(map, obj)
+		if (map->excl_prog == prog || (map->def.map_flags & BPF_F_PRESERVE_ELEMS))
+			return false;
+	for (i = 0; i < prog->insns_cnt; i++, insn++)
+		if (insn->code == (BPF_JMP | BPF_CALL) && !insn->src_reg &&
+		    (insn->imm == BPF_FUNC_tail_call || insn->imm == BPF_FUNC_override_return))
+			return false;
+	/* it has its own copy of the map with pointers to functions */
+	for (i = 0, relo = prog->reloc_desc; i < prog->nr_reloc && prog->has_callx; i++, relo++)
+		if (relo->type == RELO_DATA && obj->maps[relo->map_idx].func_ptr_cnt)
+			return false;
+	if (!def || !def->prog_prepare_load_fn)
+		return true;
+	/* Another callback can change anything. This one sets the attach type of USDT. */
+	return def->prog_prepare_load_fn == libbpf_prepare_prog_load &&
+	       !libbpf_prepare_prog_load(prog, &opts, def->cookie);
+}
+
+static struct bpf_program *prog_subprog(struct bpf_program *prog, int idx)
+{
+	return find_prog_by_sec_insn(prog->obj, prog->obj->efile.text_shndx,
+				     prog->subprogs[idx].sec_insn_off);
+}
+
+static bool prog_can_be_entry(struct bpf_program *first, struct bpf_program *prog)
+{
+	__u32 i, flags = prog->prog_flags ^ first->prog_flags;
+	struct bpf_object *obj = prog->obj;
+
+	if (prog->type != first->type || prog->log_level != first->log_level ||
+	    (prog->log_level && prog->log_buf != first->log_buf))
+		return false;
+	if (prog->type == BPF_PROG_TYPE_STRUCT_OPS) {
+		if ((flags & ~BPF_F_SLEEPABLE) ||
+		    find_prog_st_ops_map(obj, prog) != find_prog_st_ops_map(obj, first))
+			return false;
+	} else if (flags || prog->expected_attach_type != first->expected_attach_type) {
+		return false;
+	}
+	for (i = 0; i < prog->subprog_cnt; i++)
+		if (prog_subprog(prog, i)->sub_insn_off)
+			return true;
+	return false;
+}
+
+/* Records of func_info and line_info start with insn_off */
+static int append_btf_ext_info(void **dst, __u32 *dst_cnt, const void *src, __u32 src_cnt,
+			       __u32 rec_sz, __u32 from, __u32 to, __u32 off)
+{
+	__u32 i, cnt = 0, *rec;
+	void *tmp;
+
+	for (; src_cnt && *(__u32 *)src < from; src_cnt--)
+		src += rec_sz;
+	while (cnt < src_cnt && *(__u32 *)(src + cnt * rec_sz) < to)
+		cnt++;
+	if (!cnt)
+		return 0;
+	tmp = libbpf_reallocarray(*dst, *dst_cnt + cnt, rec_sz);
+	if (!tmp)
+		return -ENOMEM;
+	*dst = tmp;
+	rec = memcpy(tmp + *dst_cnt * rec_sz, src, cnt * rec_sz);
+	for (i = 0; i < cnt; i++, rec = (void *)rec + rec_sz)
+		*rec += off - from;
+	*dst_cnt += cnt;
+	return 0;
+}
+
+/* Copies function @func, insns [from, to) of @prog, to func->sub_insn_off of @img */
+static int append_shared_func(struct bpf_program *img, struct bpf_program *prog,
+			      struct bpf_program *func, size_t from, size_t to)
+{
+	size_t i, off = func->sub_insn_off;
+	struct bpf_insn *insn = img->insns + off;
+	struct reloc_desc relo;
+	int idx, tgt, err;
+
+	memcpy(insn, prog->insns + from, (to - from) * sizeof(*insn));
+	for (i = from; i < to; i++, insn++) {
+		if (!insn_is_subprog_call(insn) && !insn_is_pseudo_func(insn))
+			continue;
+		tgt = i + insn->imm + 1;
+		idx = find_subprog_idx(prog, tgt);
+		if (idx < 0)
+			return -EINVAL;
+		tgt += prog_subprog(prog, idx)->sub_insn_off - prog->subprogs[idx].sub_insn_off;
+		insn->imm = tgt - (insn - img->insns) - 1;
+	}
+	err = save_subprog_offsets(img, func);
+	for (i = 0; i < prog->nr_reloc && !err; i++) {
+		relo = prog->reloc_desc[i];
+		if (relo.type != RELO_INSN_ARRAY || relo.insn_idx < from || relo.insn_idx >= to)
+			continue;
+		relo.insn_idx += off - from;
+		err = create_jt_map(prog->obj, img, &relo);
+		img->insns[relo.insn_idx].imm = err;
+		err = min(err, 0);
+	}
+	err = err ?: append_btf_ext_info(&img->func_info, &img->func_info_cnt,
+					 prog->func_info, prog->func_info_cnt,
+					 prog->func_info_rec_size, from, to, off);
+	return err ?: append_btf_ext_info(&img->line_info, &img->line_info_cnt,
+					  prog->line_info, prog->line_info_cnt,
+					  prog->line_info_rec_size, from, to, off);
+}
+
+/* Appends @prog and the subprogs that @img does not have yet */
+static int append_shared_prog(struct bpf_program *img, struct bpf_program *prog)
+{
+	size_t old_cnt = img->insns_cnt, cnt = old_cnt + prog->subprogs[0].sub_insn_off, end;
+	struct bpf_program *subprog;
+	struct bpf_insn *insns;
+	int i, err;
+
+	prog->sub_insn_off = old_cnt;
+	for (i = 0; i < prog->subprog_cnt; i++) {
+		subprog = prog_subprog(prog, i);
+		if (subprog->sub_insn_off)
+			continue;
+		subprog->sub_insn_off = cnt;
+		cnt += subprog->insns_cnt;
+	}
+	insns = libbpf_reallocarray(img->insns, cnt, sizeof(*insns));
+	if (!insns)
+		return -ENOMEM;
+	img->insns = insns;
+	img->insns_cnt = cnt;
+
+	err = append_shared_func(img, prog, prog, 0, prog->subprogs[0].sub_insn_off);
+	for (i = 0; i < prog->subprog_cnt && !err; i++) {
+		subprog = prog_subprog(prog, i);
+		end = prog->subprogs[i].sub_insn_off + subprog->insns_cnt;
+		if (subprog->sub_insn_off > old_cnt)
+			err = append_shared_func(img, prog, subprog, end - subprog->insns_cnt, end);
+	}
+	return err;
+}
+
+/*
+ * Load @first and the programs that call the same functions with one copy of them.
+ * When it fails they are loaded one by one, each of them has all its code.
+ */
+static void bpf_object_load_shared(struct bpf_object *obj, struct bpf_program *first)
+{
+	struct bpf_program img = *first, *prog, **progs = NULL;
+	struct bpf_prog_entry *entry;
+	size_t jt_cnt = obj->jumptable_map_cnt;
+	__u32 i, cnt;
+	int err;
+
+	if (!first->can_share)
+		return;
+	first->can_share = false;
+	img.insns = img.func_info = img.line_info = img.subprogs = NULL;
+	img.insns_cnt = img.func_info_cnt = img.line_info_cnt = img.subprog_cnt = 0;
+	for (i = 0; i < obj->nr_programs; i++)
+		obj->programs[i].sub_insn_off = 0;
+
+	progs = calloc(obj->nr_programs, sizeof(*progs));
+	img.entries = calloc(obj->nr_programs, sizeof(*img.entries));
+	err = progs && img.entries ? append_shared_prog(&img, first) : -ENOMEM;
+	do {
+		cnt = img.entry_cnt;
+		bpf_object__for_each_program(prog, obj) {
+			if (err || !prog->can_share || !prog_can_be_entry(first, prog))
+				continue;
+			prog->can_share = false;
+			err = append_shared_prog(&img, prog);
+			progs[img.entry_cnt] = prog;
+			entry = &img.entries[img.entry_cnt++];
+			entry->insn_off = prog->sub_insn_off;
+			entry->prog_type = prog->type;
+			entry->prog_flags = prog->prog_flags | (obj->token_fd ? BPF_F_TOKEN_FD : 0);
+			entry->expected_attach_type = prog->expected_attach_type;
+			entry->attach_btf_id = prog->attach_btf_id;
+			entry->attach_btf_obj_fd = prog->attach_btf_obj_fd;
+			libbpf_strlcpy(entry->prog_name, prog->name, sizeof(entry->prog_name));
+		}
+	} while (cnt != img.entry_cnt);
+
+	if (!err && cnt)
+		err = bpf_object_load_prog(obj, &img, img.insns, img.insns_cnt,
+					   obj->license, obj->kern_version, &first->fd);
+	if (cnt)
+		pr_debug("prog '%s': load with %u entries: %s\n", first->name, cnt, errstr(err));
+	for (i = 0; i < cnt && !err; i++) {
+		progs[i]->fd = img.entries[i].prog_fd;
+		bpf_object__bind_rodata(obj, progs[i], progs[i]->fd);
+	}
+	while (obj->jumptable_map_cnt > jt_cnt)
+		close(obj->jumptable_maps[--obj->jumptable_map_cnt].fd);
+	free(progs);
+	free(img.entries);
+	free(img.insns);
+	free(img.func_info);
+	free(img.line_info);
+	free(img.subprogs);
+}
+
 static int
 bpf_object__load_progs(struct bpf_object *obj, int log_level)
 {
 	struct bpf_program *prog;
 	size_t i;
 	int err;
+
+	bpf_object__for_each_program(prog, obj)
+		prog->can_share = !obj->gen_loader && !log_level && prog_can_share(obj, prog);
 
 	for (i = 0; i < obj->nr_programs; i++) {
 		prog = &obj->programs[i];
@@ -9135,6 +9402,10 @@ bpf_object__load_progs(struct bpf_object *obj, int log_level)
 			continue;
 		}
 		prog->log_level |= log_level;
+
+		bpf_object_load_shared(obj, prog);
+		if (prog->fd >= 0)
+			continue;
 
 		if (obj->gen_loader)
 			bpf_program_record_relos(prog);
@@ -10767,6 +11038,8 @@ int bpf_program__set_insns(struct bpf_program *prog,
 
 	prog->insns = insns;
 	prog->insns_cnt = new_insn_cnt;
+	/* it's not known any more where they are */
+	prog->subprog_cnt = 0;
 	return 0;
 }
 
