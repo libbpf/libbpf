@@ -122,15 +122,45 @@ static inline int sys_bpf_fd(enum bpf_cmd cmd, union bpf_attr *attr,
 	return ensure_good_fd(fd);
 }
 
+/* All FDs of a load are good, or none is left */
+static int ensure_good_prog_fds(int fd, void *entries, __u32 cnt, size_t rec_size)
+{
+	struct bpf_prog_entry *entry;
+	int err;
+	__u32 i;
+
+	fd = ensure_good_fd(fd);
+	err = fd < 0 ? errno : 0;
+	for (i = 0; i < cnt && !err; i++) {
+		entry = entries + i * rec_size;
+		entry->prog_fd = ensure_good_fd(entry->prog_fd);
+		if ((int)entry->prog_fd < 0)
+			err = errno;
+	}
+	if (!err)
+		return fd;
+
+	for (i = 0; i < cnt; i++) {
+		entry = entries + i * rec_size;
+		close(entry->prog_fd);
+	}
+	close(fd);
+	errno = err;
+	return -1;
+}
+
 int sys_bpf_prog_load(union bpf_attr *attr, unsigned int size, int attempts)
 {
 	int fd;
 
 	do {
-		fd = sys_bpf_fd(BPF_PROG_LOAD, attr, size);
+		fd = sys_bpf(BPF_PROG_LOAD, attr, size);
 	} while (fd < 0 && errno == EAGAIN && --attempts > 0);
 
-	return fd;
+	if (fd < 0 || size < offsetofend(union bpf_attr, entry_rec_size))
+		return ensure_good_fd(fd);
+	return ensure_good_prog_fds(fd, (void *)(unsigned long)attr->entries, attr->entry_cnt,
+				    attr->entry_rec_size);
 }
 
 /* Probe whether kernel switched from memlock-based (RLIMIT_MEMLOCK) to
@@ -304,7 +334,7 @@ int bpf_prog_load(enum bpf_prog_type prog_type,
 		  const struct bpf_insn *insns, size_t insn_cnt,
 		  struct bpf_prog_load_opts *opts)
 {
-	const size_t attr_sz = offsetofend(union bpf_attr, keyring_id);
+	const size_t attr_sz = offsetofend(union bpf_attr, entry_rec_size);
 	void *finfo = NULL, *linfo = NULL;
 	const char *func_info, *line_info;
 	__u32 log_size, log_level, attach_prog_fd, attach_btf_obj_fd;
@@ -378,6 +408,10 @@ int bpf_prog_load(enum bpf_prog_type prog_type,
 
 	attr.fd_array = ptr_to_u64(OPTS_GET(opts, fd_array, NULL));
 	attr.fd_array_cnt = OPTS_GET(opts, fd_array_cnt, 0);
+
+	attr.entries = ptr_to_u64(OPTS_GET(opts, entries, NULL));
+	attr.entry_cnt = OPTS_GET(opts, entry_cnt, 0);
+	attr.entry_rec_size = OPTS_GET(opts, entry_rec_size, 0);
 
 	if (log_level) {
 		attr.log_buf = ptr_to_u64(log_buf);
