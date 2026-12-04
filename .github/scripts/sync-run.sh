@@ -42,14 +42,24 @@ log="${OUT_DIR}/sync.log"
 # interrupted), so tell from its output how it went
 "${LIBBPF_REPO}/scripts/sync-kernel.sh" "${LIBBPF_REPO}" "${LINUX_REPO}" bpf-master \
 	< /dev/null 2>&1 | tee "${log}" || true
+# The log also quotes commit subjects and file contents from the kernel trees,
+# so look for the status lines on a line of their own, and while the log is
+# still as sync-kernel.sh wrote it: squashing the carriage returns below can
+# leave a crafted line looking exactly like one of them
+sync_status=unknown
+if grep -qxF 'No new changes to apply, we are done!' "${log}"; then
+	sync_status=nothing-new
+elif grep -qxF 'Great! Content is identical!' "${log}"; then
+	sync_status=identical
+fi
 # Drop progress output overwritten with carriage returns
 sed -i 's/^.*\r//' "${log}"
 
-if grep -qF 'No new changes to apply, we are done!' "${log}"; then
+if [ "${sync_status}" = nothing-new ]; then
 	echo "::notice::No new libbpf changes since bpf-next ${old_next:0:12} and bpf ${old_bpf:0:12}"
 	exit 0
 fi
-if ! grep -qF 'Great! Content is identical!' "${log}"; then
+if [ "${sync_status}" != identical ]; then
 	echo "::error::Sync needs a human, see SYNC.md. The sync log and leftovers are in the run's artifact."
 	exit 1
 fi
