@@ -38,7 +38,7 @@ struct bpf_gen {
 	bool swapped_endian;
 	ssize_t cleanup_label;
 	__u32 nr_progs;
-	__u32 nr_maps;
+	__u32 prog_idx; /* of the next load */
 	int log_level;
 	int error;
 	struct ksym_relo_desc *relos;
@@ -64,7 +64,7 @@ struct bpf_gen {
 
 void bpf_gen__init(struct bpf_gen *gen, int log_level, int nr_progs, int nr_maps,
 		   int max_func_ptr_maps, int nr_kfuncs);
-int bpf_gen__finish(struct bpf_gen *gen, int nr_progs, int nr_maps);
+int bpf_gen__finish(struct bpf_gen *gen);
 void bpf_gen__free(struct bpf_gen *gen);
 void bpf_gen__load_btf(struct bpf_gen *gen, const void *raw_data, __u32 raw_size);
 void bpf_gen__map_create(struct bpf_gen *gen,
