@@ -5940,7 +5940,7 @@ retry:
 				err = bpf_object__populate_internal_map(obj, map);
 				if (err < 0)
 					goto err_out;
-			} else if (map->def.type == BPF_MAP_TYPE_ARENA) {
+			} else if (map->def.type == BPF_MAP_TYPE_ARENA && !obj->gen_loader) {
 				map->mmaped = mmap((void *)(long)map->map_extra,
 						   bpf_map_mmap_sz(map), PROT_READ | PROT_WRITE,
 						   map->map_extra ? MAP_SHARED | MAP_FIXED : MAP_SHARED,
@@ -6624,6 +6624,11 @@ static int create_jt_map(struct bpf_object *obj, struct bpf_program *prog, struc
 	__u64 insn_off;
 	__u64 *jt;
 	__u32 i;
+
+	if (obj->gen_loader) {
+		pr_warn("prog '%s': gen_loader does not support jump tables\n", prog->name);
+		return -EOPNOTSUPP;
+	}
 
 	map_fd = find_jt_map(obj, prog, sym_off);
 	if (map_fd >= 0)
@@ -10241,9 +10246,20 @@ static void bpf_object_post_load_cleanup(struct bpf_object *obj, bool force)
 static int bpf_object_check_gen_loader(struct bpf_object *obj)
 {
 	struct bpf_program *prog;
+	struct bpf_map *map;
 
 	if (!obj->gen_loader)
 		return 0;
+
+	/* nobody maps an arena before the programs are loaded */
+	bpf_object__for_each_map(map, obj) {
+		if (map->def.type != BPF_MAP_TYPE_ARENA || !map->autocreate ||
+		    (map->map_extra && !obj->arena_data))
+			continue;
+		pr_warn("map '%s': gen_loader needs an arena with map_extra and no variables\n",
+			map->name);
+		return -EOPNOTSUPP;
+	}
 
 	/*
 	 * gen_loader only records programs loaded by bpf_object__load_progs(),
