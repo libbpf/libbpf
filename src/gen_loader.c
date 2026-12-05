@@ -136,11 +136,8 @@ void bpf_gen__init(struct bpf_gen *gen, int log_level, int nr_progs, int nr_maps
 	emit(gen, BPF_MOV64_REG(BPF_REG_6, BPF_REG_1));
 
 	/* bzero stack */
-	emit(gen, BPF_MOV64_REG(BPF_REG_1, BPF_REG_10));
-	emit(gen, BPF_ALU64_IMM(BPF_ADD, BPF_REG_1, -stack_sz));
-	emit(gen, BPF_MOV64_IMM(BPF_REG_2, stack_sz));
-	emit(gen, BPF_MOV64_IMM(BPF_REG_3, 0));
-	emit(gen, BPF_EMIT_CALL(BPF_FUNC_probe_read_kernel));
+	for (i = 0; i < stack_sz; i += 4)
+		emit(gen, BPF_ST_MEM(BPF_W, BPF_REG_10, -stack_sz + i, 0));
 
 	/*
 	 * jump over cleanup code below:
