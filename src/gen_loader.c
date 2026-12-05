@@ -127,6 +127,7 @@ void bpf_gen__init(struct bpf_gen *gen, int log_level, int nr_progs, int nr_maps
 				 (nr_maps + max_func_ptr_maps + 1 + nr_kfuncs) * sizeof(int));
 	gen->prog_fds = add_data(gen, NULL, nr_progs * sizeof(int));
 	gen->log_level = log_level;
+	gen->nr_progs = nr_progs;
 	gen->nr_obj_maps = nr_maps;
 	gen->max_func_ptr_maps = max_func_ptr_maps;
 	/* their fds are closed like the fds of the maps of the object when loading fails */
@@ -371,16 +372,10 @@ static void emit_sys_close_blob(struct bpf_gen *gen, int blob_off)
 	__emit_sys_close(gen);
 }
 
-int bpf_gen__finish(struct bpf_gen *gen, int nr_progs, int nr_maps)
+int bpf_gen__finish(struct bpf_gen *gen)
 {
 	int i;
 
-	if (nr_progs < gen->nr_progs || nr_maps != gen->nr_maps) {
-		pr_warn("nr_progs %d/%u nr_maps %d/%u mismatch\n",
-			nr_progs, gen->nr_progs, nr_maps, gen->nr_maps);
-		gen->error = -EFAULT;
-		return gen->error;
-	}
 	emit_sys_close_stack(gen, stack_off(btf_fd));
 	/* programs hold their maps with pointers to functions, nothing else needs them */
 	for (i = 0; i < gen->nr_func_ptr_maps; i++)
@@ -388,11 +383,11 @@ int bpf_gen__finish(struct bpf_gen *gen, int nr_progs, int nr_maps)
 	for (i = 0; i < gen->nr_progs; i++)
 		move_blob2ctx(gen,
 			      sizeof(struct bpf_loader_ctx) +
-			      sizeof(struct bpf_map_desc) * gen->nr_maps +
+			      sizeof(struct bpf_map_desc) * gen->nr_obj_maps +
 			      sizeof(struct bpf_prog_desc) * i +
 			      offsetof(struct bpf_prog_desc, prog_fd), 4,
 			      blob_prog_fd_off(gen, i));
-	for (i = 0; i < gen->nr_maps; i++)
+	for (i = 0; i < gen->nr_obj_maps; i++)
 		move_blob2ctx(gen,
 			      sizeof(struct bpf_loader_ctx) +
 			      sizeof(struct bpf_map_desc) * i +
@@ -492,7 +487,7 @@ void bpf_gen__map_create(struct bpf_gen *gen,
 {
 	int attr_size = offsetofend(union bpf_attr, map_extra);
 	bool close_inner_map_fd = false;
-	int map_create_attr, idx;
+	int map_create_attr;
 	union bpf_attr attr;
 
 	memset(&attr, 0, attr_size);
@@ -559,13 +554,9 @@ void bpf_gen__map_create(struct bpf_gen *gen,
 		 */
 		emit(gen, BPF_STX_MEM(BPF_W, BPF_REG_10, BPF_REG_7,
 				      stack_off(inner_map_fd)));
-	} else if (map_idx != gen->nr_maps) {
-		gen->error = -EDOM; /* internal bug */
-		return;
 	} else {
-		idx = gen->nr_maps++;
 		emit2(gen, BPF_LD_IMM64_RAW_FULL(BPF_REG_1, BPF_PSEUDO_MAP_IDX_VALUE,
-						 0, 0, 0, blob_fd_array_off(gen, idx)));
+						 0, 0, 0, blob_fd_array_off(gen, map_idx)));
 		emit(gen, BPF_STX_MEM(BPF_W, BPF_REG_1, BPF_REG_7, 0));
 	}
 	if (close_inner_map_fd)
@@ -1058,7 +1049,7 @@ void bpf_gen__prog_load(struct bpf_gen *gen,
 		attr_size = offsetofend(union bpf_attr, entry_rec_size);
 	} else if (gen->has_entries) {
 		emit2(gen, BPF_LD_IMM64_RAW_FULL(BPF_REG_0, BPF_PSEUDO_MAP_IDX_VALUE,
-						 0, 0, 0, blob_prog_fd_off(gen, gen->nr_progs)));
+						 0, 0, 0, blob_prog_fd_off(gen, gen->prog_idx)));
 		emit(gen, BPF_LDX_MEM(BPF_W, BPF_REG_0, BPF_REG_0, 0));
 		out = emit_goto_unless(gen, BPF_JEQ, BPF_REG_0);
 	}
@@ -1069,7 +1060,7 @@ void bpf_gen__prog_load(struct bpf_gen *gen,
 	/* add insns to blob of bytes */
 	insns_off = add_data(gen, insns, insn_cnt * sizeof(struct bpf_insn));
 	pr_debug("gen: prog_load: prog_idx %u type %u insn off %d insns_cnt %zu license off %d\n",
-		 gen->nr_progs, prog_type, insns_off, insn_cnt, license_off);
+		 gen->prog_idx, prog_type, insns_off, insn_cnt, license_off);
 
 	/* convert blob insns to target endianness */
 	if (gen->swapped_endian && !gen->error) {
@@ -1187,7 +1178,7 @@ void bpf_gen__prog_load(struct bpf_gen *gen,
 		emit_check_err(gen);
 	/* remember prog_fd in the blob, if successful */
 	emit2(gen, BPF_LD_IMM64_RAW_FULL(BPF_REG_1, BPF_PSEUDO_MAP_IDX_VALUE,
-					 0, 0, 0, blob_prog_fd_off(gen, gen->nr_progs)));
+					 0, 0, 0, blob_prog_fd_off(gen, gen->prog_idx)));
 	emit(gen, BPF_STX_MEM(BPF_W, BPF_REG_1, BPF_REG_7, 0));
 	for (i = 0; i < entry_cnt; i++)
 		move_blob2blob(gen, blob_prog_fd_off(gen, load_attr->entries[i].prog_fd), 4,
@@ -1196,8 +1187,6 @@ void bpf_gen__prog_load(struct bpf_gen *gen,
 		emit_label(gen, out);
 	if (entry_cnt)
 		gen->has_entries = true;
-	else
-		gen->nr_progs++;
 }
 
 /*
