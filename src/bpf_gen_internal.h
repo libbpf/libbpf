@@ -53,6 +53,8 @@ struct bpf_gen {
 	int prog_fds;
 	bool has_entries;
 	int nr_fd_array;
+	int dense_fds; /* see add_dense_fd_array() */
+	int nr_dense_fds;
 	/*
 	 * Maps with pointers to functions, that programs get their own copies
 	 * of, take slots in fd_array after nr_obj_maps maps of the object.
@@ -74,7 +76,7 @@ void bpf_gen__map_create(struct bpf_gen *gen,
 void bpf_gen__prog_load(struct bpf_gen *gen,
 			enum bpf_prog_type prog_type, const char *prog_name,
 			const char *license, struct bpf_insn *insns, size_t insn_cnt,
-			struct bpf_prog_load_opts *load_attr);
+			struct bpf_prog_load_opts *load_attr, int arena_idx);
 void bpf_gen__map_update_elem(struct bpf_gen *gen, int map_idx, void *value, __u32 value_size,
 			      __u64 flags);
 void bpf_gen__struct_ops_update_elem(struct bpf_gen *gen, int map_idx, void *value,
