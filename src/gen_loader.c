@@ -688,6 +688,13 @@ static void emit_bpf_kallsyms_lookup_name(struct bpf_gen *gen, struct ksym_relo_
 	debug_ret(gen, "kallsyms_lookup_name(%s,%d)", relo->name, relo->kind);
 }
 
+/* Copies an fd to the next slot of the dense fd_array. R1 points to the slot. */
+static int add_dense_fd(struct bpf_gen *gen, int blob_off)
+{
+	move_blob2blob(gen, gen->dense_fds + gen->nr_dense_fds * sizeof(int), 4, blob_off);
+	return gen->nr_dense_fds++;
+}
+
 /* Expects:
  * BPF_REG_8 - pointer to instruction
  *
@@ -749,6 +756,14 @@ static void emit_relo_kfunc_btf(struct bpf_gen *gen, struct ksym_relo_desc *relo
 	emit(gen, BPF_JMP_IMM(BPF_JA, 0, 0, 1));
 	/* store index into insn[insn_idx].off */
 	emit(gen, BPF_ST_MEM(BPF_H, BPF_REG_8, offsetof(struct bpf_insn, off), btf_fd_idx));
+	if (gen->nr_dense_fds) {
+		/* the slot repeats the arena unless the kfunc is found in a module */
+		btf_fd_idx = add_dense_fd(gen, gen->dense_fds);
+		emit(gen, BPF_ALU64_IMM(BPF_ARSH, BPF_REG_7, 32));
+		emit(gen, BPF_JMP_IMM(BPF_JSLE, BPF_REG_7, 0, 2));
+		emit(gen, BPF_STX_MEM(BPF_W, BPF_REG_1, BPF_REG_7, 0));
+		emit(gen, BPF_ST_MEM(BPF_H, BPF_REG_8, offsetof(struct bpf_insn, off), btf_fd_idx));
+	}
 log:
 	if (!gen->log_level)
 		return;
@@ -1019,6 +1034,29 @@ static int add_entries(struct bpf_gen *gen, struct bpf_prog_load_opts *load_attr
 	return off;
 }
 
+/*
+ * gen->fd_array has holes and all maps, so it cannot go with fd_array_cnt.
+ * Put the fds of maps into the insns and pass another array: arena | kfuncs.
+ * The fds are copies. They are closed through gen->fd_array.
+ */
+static void add_dense_fd_array(struct bpf_gen *gen, int arena_idx, int insns, size_t insn_cnt)
+{
+	struct bpf_insn *insn;
+
+	for (insn = gen->data_start + insns; insn_cnt--; insn++) {
+		if (is_ldimm64_insn(insn) && insn->src_reg == BPF_PSEUDO_MAP_IDX)
+			insn->src_reg = BPF_PSEUDO_MAP_FD;
+		else if (is_ldimm64_insn(insn) && insn->src_reg == BPF_PSEUDO_MAP_IDX_VALUE)
+			insn->src_reg = BPF_PSEUDO_MAP_VALUE;
+		else
+			continue;
+		move_blob2blob(gen, (void *)&insn->imm - gen->data_start, 4,
+			       blob_fd_array_off(gen, insn->imm));
+	}
+	gen->dense_fds = add_data(gen, NULL, (1 + gen->relo_cnt) * sizeof(int));
+	add_dense_fd(gen, blob_fd_array_off(gen, arena_idx));
+}
+
 #define entry_field(entries, i, field) \
 	(entries + i * sizeof(struct bpf_prog_entry) + offsetof(struct bpf_prog_entry, field))
 
@@ -1029,7 +1067,7 @@ static int add_entries(struct bpf_gen *gen, struct bpf_prog_load_opts *load_attr
 void bpf_gen__prog_load(struct bpf_gen *gen,
 			enum bpf_prog_type prog_type, const char *prog_name,
 			const char *license, struct bpf_insn *insns, size_t insn_cnt,
-			struct bpf_prog_load_opts *load_attr)
+			struct bpf_prog_load_opts *load_attr, int arena_idx)
 {
 	int func_info_tot_sz = load_attr->func_info_cnt *
 			       load_attr->func_info_rec_size;
@@ -1042,6 +1080,8 @@ void bpf_gen__prog_load(struct bpf_gen *gen,
 	int i, entries = 0, entry_cnt = load_attr->entry_cnt, out = 0;
 	union bpf_attr attr;
 
+	if (arena_idx >= 0)
+		attr_size = offsetofend(union bpf_attr, fd_array_cnt);
 	if (entry_cnt) {
 		attr_size = offsetofend(union bpf_attr, entry_rec_size);
 	} else if (gen->has_entries) {
@@ -1058,6 +1098,9 @@ void bpf_gen__prog_load(struct bpf_gen *gen,
 	insns_off = add_data(gen, insns, insn_cnt * sizeof(struct bpf_insn));
 	pr_debug("gen: prog_load: prog_idx %u type %u insn off %d insns_cnt %zu license off %d\n",
 		 gen->prog_idx, prog_type, insns_off, insn_cnt, license_off);
+
+	if (arena_idx >= 0 && !gen->error)
+		add_dense_fd_array(gen, arena_idx, insns_off, insn_cnt);
 
 	/* convert blob insns to target endianness */
 	if (gen->swapped_endian && !gen->error) {
@@ -1159,6 +1202,13 @@ void bpf_gen__prog_load(struct bpf_gen *gen,
 				      offsetof(union bpf_attr, attach_btf_obj_fd)));
 	}
 	emit_relos(gen, insns_off);
+	if (gen->nr_dense_fds) {
+		emit_rel_store(gen, attr_field(prog_load_attr, fd_array), gen->dense_fds);
+		emit2(gen, BPF_LD_IMM64_RAW_FULL(BPF_REG_1, BPF_PSEUDO_MAP_IDX_VALUE, 0, 0, 0,
+						 attr_field(prog_load_attr, fd_array_cnt)));
+		emit(gen, BPF_ST_MEM(BPF_W, BPF_REG_1, 0, gen->nr_dense_fds));
+		gen->nr_dense_fds = 0;
+	}
 	/* emit PROG_LOAD command */
 	emit_sys_bpf(gen, BPF_PROG_LOAD, prog_load_attr, attr_size);
 	debug_ret(gen, "prog_load %s insn_cnt %d", attr.prog_name, attr.insn_cnt);

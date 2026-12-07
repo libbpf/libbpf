@@ -8669,7 +8669,7 @@ static int bpf_object__bind_arena(struct bpf_object *obj, struct bpf_program *pr
 	struct bpf_map *map;
 	int err;
 
-	if (obj->gen_loader || obj->arena_map_idx < 0 || !kernel_supports(obj, FEAT_FD_ARRAY_CNT))
+	if (obj->arena_map_idx < 0 || !kernel_supports(obj, FEAT_FD_ARRAY_CNT))
 		return 0;
 	map = &obj->maps[obj->arena_map_idx];
 	/*
@@ -8807,8 +8807,10 @@ static int bpf_object_load_prog(struct bpf_object *obj, struct bpf_program *prog
 	}
 
 	if (obj->gen_loader) {
+		/* bpf_object__bind_arena() has set the count, the loader has its own fds */
 		bpf_gen__prog_load(obj->gen_loader, prog->type, prog->name,
-				   license, insns, insns_cnt, &load_attr);
+				   license, insns, insns_cnt, &load_attr,
+				   load_attr.fd_array_cnt ? obj->arena_map_idx : -1);
 		*prog_fd = -1;
 		return 0;
 	}
