@@ -5335,7 +5335,7 @@ static int bpf_object_prepare_token(struct bpf_object *obj)
 	bool mandatory;
 	enum libbpf_print_level level;
 
-	if (obj->gen_loader)
+	if (obj->token_fd || obj->gen_loader)
 		return 0;
 
 	/* token is explicitly prevented */
@@ -10962,6 +10962,11 @@ int bpf_object__gen_loader(struct bpf_object *obj, struct gen_loader_opts *opts)
 	gen->opts = opts;
 	gen->swapped_endian = !is_native_endianness(obj);
 	obj->gen_loader = gen;
+	if (obj->token_fd) {
+		close(obj->token_fd);
+		obj->token_fd = 0;
+		obj->feat_cache->token_fd = 0;
+	}
 	return 0;
 }
 
@@ -16091,6 +16096,10 @@ int bpf_program__set_attach_target(struct bpf_program *prog,
 		prog->attach_prog_fd = attach_prog_fd;
 		return 0;
 	}
+
+	err = bpf_object_prepare_token(prog->obj);
+	if (err)
+		return libbpf_err(err);
 
 	if (attach_prog_fd) {
 		btf_id = libbpf_find_prog_btf_id(attach_func_name,
