@@ -561,6 +561,9 @@ LIBBPF_API int bpf_link_get_fd_by_id_opts(__u32 id,
 				const struct bpf_get_fd_by_id_opts *opts);
 LIBBPF_API int bpf_obj_get_info_by_fd(int bpf_fd, void *info, __u32 *info_len);
 
+LIBBPF_API int bpf_get_next_id_opts(__u32 start_id, __u32 *next_id, enum bpf_cmd cmd,
+				    const struct bpf_get_fd_by_id_opts *opts);
+
 /**
  * @brief **bpf_prog_get_info_by_fd()** obtains information about the BPF
  * program corresponding to *prog_fd*.
