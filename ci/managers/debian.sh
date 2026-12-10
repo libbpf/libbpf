@@ -47,15 +47,15 @@ for phase in "${PHASES[@]}"; do
             docker_exec aptitude -y install "${ADDITIONAL_DEPS[@]}"
             echo -e "::endgroup::"
             ;;
-        RUN|RUN_CLANG|RUN_CLANG14|RUN_CLANG15|RUN_CLANG16|RUN_GCC10|RUN_GCC11|RUN_GCC12|RUN_ASAN|RUN_CLANG_ASAN|RUN_GCC10_ASAN)
+        RUN|RUN_CLANG|RUN_CLANG21|RUN_CLANG22|RUN_CLANG23|RUN_GCC13|RUN_GCC14|RUN_GCC15|RUN_ASAN|RUN_CLANG_ASAN|RUN_GCC13_ASAN)
             CC="cc"
-            if [[ "$phase" =~ "RUN_CLANG(\d+)(_ASAN)?" ]]; then
+            if [[ "$phase" =~ ^RUN_CLANG([0-9]+)(_ASAN)?$ ]]; then
                 ENV_VARS="-e CC=clang-${BASH_REMATCH[1]} -e CXX=clang++-${BASH_REMATCH[1]}"
                 CC="clang-${BASH_REMATCH[1]}"
             elif [[ "$phase" = *"CLANG"* ]]; then
                 ENV_VARS="-e CC=clang -e CXX=clang++"
                 CC="clang"
-            elif [[ "$phase" =~ "RUN_GCC(\d+)(_ASAN)?" ]]; then
+            elif [[ "$phase" =~ ^RUN_GCC([0-9]+)(_ASAN)?$ ]]; then
                 ENV_VARS="-e CC=gcc-${BASH_REMATCH[1]} -e CXX=g++-${BASH_REMATCH[1]}"
                 CC="gcc-${BASH_REMATCH[1]}"
             fi
