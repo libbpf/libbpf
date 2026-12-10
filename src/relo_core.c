@@ -1550,7 +1550,9 @@ static int bpf_core_composites_match(const struct btf *local_btf, const struct b
  *     enum64 (see below)
  * Then, depending on type:
  * - integers:
- *   - match if size and signedness match
+ *   - sizes must match
+ *   - if either type is plain char, both must be plain char
+ *   - otherwise signedness must match
  * - arrays & pointers:
  *   - target types are recursively matched
  * - structs & unions:
@@ -1585,15 +1587,35 @@ recur:
 	if (!local_t || !targ_t)
 		return -EINVAL;
 
+	local_k = btf_kind(local_t);
+	targ_k = btf_kind(targ_t);
+
+	if (local_k == BTF_KIND_INT) {
+		const char *local_name, *targ_name;
+		bool local_char, targ_char;
+
+		if (targ_k != BTF_KIND_INT || local_t->size != targ_t->size)
+			return 0;
+
+		local_name = btf__name_by_offset(local_btf, local_t->name_off);
+		targ_name = btf__name_by_offset(targ_btf, targ_t->name_off);
+		local_char = local_name && strcmp(local_name, "char") == 0;
+		targ_char = targ_name && strcmp(targ_name, "char") == 0;
+
+		/* The signedness of plain char depends on compiler flags. */
+		if (local_char || targ_char)
+			return local_char && targ_char;
+
+		return (btf_int_encoding(local_t) & BTF_INT_SIGNED) ==
+		       (btf_int_encoding(targ_t) & BTF_INT_SIGNED);
+	}
+
 	/* While the name check happens after typedefs are skipped, root-level
 	 * typedefs would still be name-matched as that's the contract with
 	 * callers.
 	 */
 	if (!bpf_core_names_match(local_btf, local_t->name_off, targ_btf, targ_t->name_off))
 		return 0;
-
-	local_k = btf_kind(local_t);
-	targ_k = btf_kind(targ_t);
 
 	switch (local_k) {
 	case BTF_KIND_UNKN:
@@ -1643,18 +1665,6 @@ recur:
 			return bpf_core_composites_match(local_btf, local_t, targ_btf, targ_t,
 							 behind_ptr, level);
 		}
-	case BTF_KIND_INT: {
-		__u8 local_sgn;
-		__u8 targ_sgn;
-
-		if (local_k != targ_k)
-			return 0;
-
-		local_sgn = btf_int_encoding(local_t) & BTF_INT_SIGNED;
-		targ_sgn = btf_int_encoding(targ_t) & BTF_INT_SIGNED;
-
-		return local_t->size == targ_t->size && local_sgn == targ_sgn;
-	}
 	case BTF_KIND_PTR:
 		if (local_k != targ_k)
 			return 0;
