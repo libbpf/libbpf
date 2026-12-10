@@ -1031,6 +1031,14 @@ static int insn_bytes_to_bpf_size(__u32 sz)
 	}
 }
 
+/* ALU zero-extends imm, ALU64 sign-extends it */
+static bool insn_imm_fits(const struct bpf_insn *insn, __u64 val)
+{
+	if (BPF_CLASS(insn->code) == BPF_ALU)
+		return val == (__u32)val;
+	return (__s64)val == (__s32)val;
+}
+
 /*
  * Patch relocatable BPF instruction.
  *
@@ -1073,6 +1081,11 @@ int bpf_core_patch_insn(const char *prog_name, struct bpf_insn *insn,
 				insn_idx, insn->imm, (unsigned long long)orig_val,
 				(unsigned long long)new_val);
 			return -EINVAL;
+		}
+		if (!insn_imm_fits(insn, new_val)) {
+			pr_warn("prog '%s': relo #%d: insn #%d (ALU/ALU64) value out of range: 0x%llx\n",
+				prog_name, relo_idx, insn_idx, (unsigned long long)new_val);
+			return bpf_core_poison_insn(prog_name, relo_idx, insn, insn_idx);
 		}
 		orig_val = insn->imm;
 		insn->imm = new_val;
