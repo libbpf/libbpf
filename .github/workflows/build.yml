@@ -25,22 +25,22 @@ jobs:
             target: RUN_ASAN
           - name: clang ASan+UBSan
             target: RUN_CLANG_ASAN
-          - name: gcc-10 ASan+UBSan
-            target: RUN_GCC10_ASAN
+          - name: gcc-13 ASan+UBSan
+            target: RUN_GCC13_ASAN
           - name: clang
             target: RUN_CLANG
-          - name: clang-14
-            target: RUN_CLANG14
-          - name: clang-15
-            target: RUN_CLANG15
-          - name: clang-16
-            target: RUN_CLANG16
-          - name: gcc-10
-            target: RUN_GCC10
-          - name: gcc-11
-            target: RUN_GCC11
-          - name: gcc-12
-            target: RUN_GCC12
+          - name: clang-21
+            target: RUN_CLANG21
+          - name: clang-22
+            target: RUN_CLANG22
+          - name: clang-23
+            target: RUN_CLANG23
+          - name: gcc-13
+            target: RUN_GCC13
+          - name: gcc-14
+            target: RUN_GCC14
+          - name: gcc-15
+            target: RUN_GCC15
     steps:
       - uses: actions/checkout@v4
         name: Checkout
