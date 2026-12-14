@@ -33,10 +33,11 @@ TOPDIR = ..
 INCLUDES := -I. -I$(TOPDIR)/include -I$(TOPDIR)/include/uapi
 ALL_CFLAGS := $(INCLUDES)
 
-SHARED_CFLAGS += -fPIC -fvisibility=hidden -DSHARED
+SHARED_CFLAGS += -fPIC -DSHARED
 
 CFLAGS ?= -g -O2 -Werror -Wall -std=gnu89
 ALL_CFLAGS += $(CFLAGS) 						\
+	      -fvisibility=hidden					\
 	      -D_LARGEFILE64_SOURCE -D_FILE_OFFSET_BITS=64		\
 	      -Wno-unknown-warning-option -Wno-format-overflow		\
 	      $(EXTRA_CFLAGS)
