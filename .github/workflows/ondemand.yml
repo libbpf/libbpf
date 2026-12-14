@@ -19,6 +19,9 @@ on:
         default: 'ubuntu-24.04'
         required: true
 
+permissions:
+  contents: read
+
 jobs:
   vmtest:
     name: ${{ inputs.kernel }} kernel llvm-${{ inputs.llvm-version }} pahole@${{ inputs.pahole }}
