@@ -7,6 +7,9 @@ on:
   schedule:
     - cron:  '0 18 * * *'
 
+permissions:
+  contents: read
+
 jobs:
   coverity:
     runs-on: ubuntu-latest

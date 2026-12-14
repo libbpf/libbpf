@@ -22,6 +22,10 @@ on:
         required: false
         default: '18'
         type: string
+
+permissions:
+  contents: read
+
 jobs:
   vmtest:
     name: pahole@${{ inputs.pahole }}

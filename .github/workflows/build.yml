@@ -6,6 +6,9 @@ on:
   schedule:
     - cron:  '0 18 * * *'
 
+permissions:
+  contents: read
+
 concurrency:
   group: ci-build-${{ github.head_ref || github.run_id }}
   cancel-in-progress: true
