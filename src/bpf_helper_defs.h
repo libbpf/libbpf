@@ -4053,6 +4053,9 @@ static long (* const bpf_snprintf)(char *str, __u32 str_size, const char *fmt, _
  *
  * 	Execute bpf syscall with given arguments.
  *
+ * 	The *entries* of **BPF_PROG_LOAD** have to follow the attributes,
+ * 	*attr_size* covers both.
+ *
  * Returns
  * 	A syscall result.
  */
@@ -4559,7 +4562,8 @@ static struct mptcp_sock *(* const bpf_skc_to_mptcp_sock)(void *sk) = (void *) 1
  *
  * 	Get a dynptr to local memory *data*.
  *
- * 	*data* must be a ptr to a map value.
+ * 	*data* must be a ptr to a map value or a memory argument of
+ * 	a global function.
  * 	The maximum *size* supported is DYNPTR_MAX_SIZE.
  * 	*flags* is currently unused.
  *
