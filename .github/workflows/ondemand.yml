@@ -9,9 +9,6 @@ on:
       llvm-version:
         default: '18'
         required: true
-      kernel:
-        default: 'LATEST'
-        required: true
       pahole:
         default: "master"
         required: true
@@ -24,11 +21,10 @@ permissions:
 
 jobs:
   vmtest:
-    name: ${{ inputs.kernel }} kernel llvm-${{ inputs.llvm-version }} pahole@${{ inputs.pahole }}
+    name: llvm-${{ inputs.llvm-version }}
     uses: ./.github/workflows/vmtest.yml
     with:
       runs_on: ${{ inputs.runs-on }}
-      kernel: ${{ inputs.kernel }}
       arch: ${{ inputs.arch }}
       llvm-version: ${{ inputs.llvm-version }}
       pahole: ${{ inputs.pahole }}
