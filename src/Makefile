@@ -109,6 +109,7 @@ all: $(STATIC_LIBS) $(SHARED_LIBS) $(PC_FILE)
 
 $(OBJDIR)/libbpf.a: $(STATIC_OBJS)
 	$(call msg,AR,$@)
+	$(Q)rm -f $@
 	$(Q)$(AR) rcs $@ $^
 
 $(OBJDIR)/libbpf.so: $(OBJDIR)/libbpf.so.$(LIBBPF_MAJOR_VERSION)
@@ -174,7 +175,9 @@ install_pkgconfig: $(PC_FILE)
 
 clean:
 	$(call msg,CLEAN)
-	$(Q)rm -rf *.o *.a *.so *.so.* *.pc $(SHARED_OBJDIR) $(STATIC_OBJDIR)
+	$(Q)rm -rf *.o *.a *.so *.so.* *.pc \
+		$(addprefix $(OBJDIR)/,*.o *.a *.so *.so.* *.pc) \
+		$(SHARED_OBJDIR) $(STATIC_OBJDIR)
 
 .PHONY: cscope tags force
 cscope:
